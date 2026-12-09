@@ -18,12 +18,22 @@ MED_COLS = ["metformin", "repaglinide", "nateglinide", "chlorpropamide", "glimep
             "glipizide-metformin", "glimepiride-pioglitazone",
             "metformin-rosiglitazone", "metformin-pioglitazone"]
 
-LOG_COLS = ["time_in_hospital", "num_lab_procedures", "num_procedures", "num_medications",
-            "number_outpatient", "number_emergency", "number_inpatient", "number_diagnoses",
+# num_lab_procedures is close to symmetric and number_diagnoses is capped at 9,
+# so a log only distorts them. See the Exploration notebook.
+LOG_COLS = ["time_in_hospital", "num_procedures", "num_medications",
+            "number_outpatient", "number_emergency", "number_inpatient",
             "prior_visits", "prior_acute_visits", "meds_per_day", "labs_per_day",
             "n_meds_active", "n_meds_changed", "age_x_inpatient", "los_x_diagnoses"]
 
+VISIT_COLS = ["number_outpatient", "number_emergency", "number_inpatient"]
+MAX_DIAGNOSES = 9
+
+# diag1_nat_err only recodes the circulatory and respiratory diag_1 groups,
+# so it is off by default. A missing value means a neutral ratio of 1.0.
 EXTERNAL_NUMERIC = ["diag1_nat_err"]
+
+RENAL_CODES = ("585", "403")
+HEART_FAILURE_CODES = ("428",)
 
 
 def load_raw(path):
@@ -78,22 +88,33 @@ DISCHARGE = {1: "Home", 6: "HomeHealth", 8: "HomeHealth", 3: "SNF", 4: "SNF", 24
 class FeatureEngineer(BaseEstimator, TransformerMixin):
 
     def __init__(self, top_specialties=10, add_interactions=True, group_diagnoses=True,
-                 keep_payer=True, keep_med_detail=True, log_counts=True):
+                 keep_payer=True, keep_med_detail=True, log_counts=True,
+                 clip_quantile=0.99, add_dx_flags=True, keep_external=False):
         self.top_specialties = top_specialties
         self.add_interactions = add_interactions
         self.group_diagnoses = group_diagnoses
         self.keep_payer = keep_payer
         self.keep_med_detail = keep_med_detail
         self.log_counts = log_counts
+        self.clip_quantile = clip_quantile
+        self.add_dx_flags = add_dx_flags
+        self.keep_external = keep_external
 
     def fit(self, X, y=None):
         spec = X["medical_specialty"].fillna("Missing").value_counts()
         self.specialties_ = list(spec.drop("Missing", errors="ignore").index[: self.top_specialties])
         self.med_cols_ = [c for c in MED_COLS if c in X and X[c].nunique() > 1]
+        if self.clip_quantile is not None:
+            self.visit_caps_ = X[VISIT_COLS].quantile(self.clip_quantile).to_dict()
+        else:
+            self.visit_caps_ = {}
         return self
 
     def transform(self, X):
         X = X.copy()
+        for c, cap in self.visit_caps_.items():
+            X[c] = X[c].clip(upper=cap)
+        X["number_diagnoses"] = X["number_diagnoses"].clip(upper=MAX_DIAGNOSES)
         out = pd.DataFrame(index=X.index)
         for c in ["time_in_hospital", "num_lab_procedures", "num_procedures", "num_medications",
                   "number_outpatient", "number_emergency", "number_inpatient", "number_diagnoses"]:
@@ -109,9 +130,14 @@ class FeatureEngineer(BaseEstimator, TransformerMixin):
         if self.add_interactions:
             out["age_x_inpatient"] = out["age_mid"] * X["number_inpatient"]
             out["los_x_diagnoses"] = X["time_in_hospital"] * X["number_diagnoses"]
-        for c in EXTERNAL_NUMERIC:
-            if c in X:
-                out[c] = X[c].astype(float)
+        if self.add_dx_flags:
+            diags = X[["diag_1", "diag_2", "diag_3"]].astype(str)
+            out["dx_renal"] = diags.apply(lambda s: s.str.startswith(RENAL_CODES)).any(axis=1).astype(int)
+            out["dx_heart_failure"] = diags.apply(lambda s: s.str.startswith(HEART_FAILURE_CODES)).any(axis=1).astype(int)
+        if self.keep_external:
+            for c in EXTERNAL_NUMERIC:
+                if c in X:
+                    out[c] = X[c].astype(float).fillna(1.0)
         out["race"] = X["race"].fillna("Unknown")
         out["gender"] = X["gender"]
         out["admission_type"] = X["admission_type_id"].map(ADMIT_TYPE).fillna("Unknown")
@@ -139,9 +165,11 @@ class FeatureEngineer(BaseEstimator, TransformerMixin):
 
 def build_preprocessor(top_specialties=10, add_interactions=True, group_diagnoses=True,
                        keep_payer=True, keep_med_detail=True, log_counts=True,
+                       clip_quantile=0.99, add_dx_flags=True, keep_external=False,
                        min_frequency=0.005, impute_strategy="median"):
     fe = FeatureEngineer(top_specialties, add_interactions, group_diagnoses,
-                         keep_payer, keep_med_detail, log_counts)
+                         keep_payer, keep_med_detail, log_counts,
+                         clip_quantile, add_dx_flags, keep_external)
     num = Pipeline([("imp", SimpleImputer(strategy=impute_strategy)),
                     ("scale", StandardScaler())])
     cat = OneHotEncoder(handle_unknown="infrequent_if_exist", min_frequency=min_frequency,
