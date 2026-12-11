@@ -1,3 +1,5 @@
 *.csv
 *.DS_Store
 __pycache__/
+*.zip
+Nutosis - Training.ipynb

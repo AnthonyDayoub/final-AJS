@@ -88,8 +88,9 @@ DISCHARGE = {1: "Home", 6: "HomeHealth", 8: "HomeHealth", 3: "SNF", 4: "SNF", 24
 class FeatureEngineer(BaseEstimator, TransformerMixin):
 
     def __init__(self, top_specialties=10, add_interactions=True, group_diagnoses=True,
-                 keep_payer=True, keep_med_detail=True, log_counts=True,
-                 clip_quantile=0.99, add_dx_flags=True, keep_external=False):
+                 keep_payer=True, keep_med_detail=False, log_counts=True,
+                 clip_quantile=0.99, add_dx_flags=True, keep_external=False,
+                 keep_demographics=False):
         self.top_specialties = top_specialties
         self.add_interactions = add_interactions
         self.group_diagnoses = group_diagnoses
@@ -99,6 +100,7 @@ class FeatureEngineer(BaseEstimator, TransformerMixin):
         self.clip_quantile = clip_quantile
         self.add_dx_flags = add_dx_flags
         self.keep_external = keep_external
+        self.keep_demographics = keep_demographics
 
     def fit(self, X, y=None):
         spec = X["medical_specialty"].fillna("Missing").value_counts()
@@ -138,8 +140,10 @@ class FeatureEngineer(BaseEstimator, TransformerMixin):
             for c in EXTERNAL_NUMERIC:
                 if c in X:
                     out[c] = X[c].astype(float).fillna(1.0)
-        out["race"] = X["race"].fillna("Unknown")
-        out["gender"] = X["gender"]
+        # Race and gender barely move the readmit rate (see Exploration), so they are off by default.
+        if self.keep_demographics:
+            out["race"] = X["race"].fillna("Unknown")
+            out["gender"] = X["gender"]
         out["admission_type"] = X["admission_type_id"].map(ADMIT_TYPE).fillna("Unknown")
         out["admission_source"] = X["admission_source_id"].map(ADMIT_SRC).fillna("Other/Unknown")
         out["discharge"] = X["discharge_disposition_id"].map(DISCHARGE).fillna("Other")
@@ -153,8 +157,11 @@ class FeatureEngineer(BaseEstimator, TransformerMixin):
         out["max_glu_serum"] = X["max_glu_serum"].fillna("NotTested")
         out["change"] = X["change"]
         out["diabetesMed"] = X["diabetesMed"]
+        # Insulin status is always kept; the individual oral drugs are optional.
+        if "insulin" in self.med_cols_:
+            out["med_insulin"] = X["insulin"]
         if self.keep_med_detail:
-            for c in ["insulin", "metformin", "glipizide", "glyburide", "pioglitazone", "rosiglitazone"]:
+            for c in ["metformin", "glipizide", "glyburide", "pioglitazone", "rosiglitazone"]:
                 if c in self.med_cols_:
                     out["med_" + c] = X[c]
         if self.log_counts:
@@ -164,12 +171,14 @@ class FeatureEngineer(BaseEstimator, TransformerMixin):
 
 
 def build_preprocessor(top_specialties=10, add_interactions=True, group_diagnoses=True,
-                       keep_payer=True, keep_med_detail=True, log_counts=True,
+                       keep_payer=True, keep_med_detail=False, log_counts=True,
                        clip_quantile=0.99, add_dx_flags=True, keep_external=False,
-                       min_frequency=0.005, impute_strategy="median"):
+                       keep_demographics=False, min_frequency=0.005,
+                       impute_strategy="median"):
     fe = FeatureEngineer(top_specialties, add_interactions, group_diagnoses,
                          keep_payer, keep_med_detail, log_counts,
-                         clip_quantile, add_dx_flags, keep_external)
+                         clip_quantile, add_dx_flags, keep_external,
+                         keep_demographics)
     num = Pipeline([("imp", SimpleImputer(strategy=impute_strategy)),
                     ("scale", StandardScaler())])
     cat = OneHotEncoder(handle_unknown="infrequent_if_exist", min_frequency=min_frequency,
